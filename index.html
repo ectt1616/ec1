@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>色彩空间转换器 | CIE 1931 & RGB</title>
+    <style>
+        :root { --primary: #2c3e50; --bg: #f8f9fa; --card-bg: #ffffff; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background-color: var(--bg); color: var(--primary); margin: 0; padding: 20px; display: flex; justify-content: center; }
+        .container { max-width: 1000px; width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        .card { background: var(--card-bg); padding: 25px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
+        h1 { grid-column: span 2; text-align: center; margin-bottom: 0; }
+        .header-sub { grid-column: span 2; text-align: center; color: #666; margin-bottom: 20px; }
+        .form-group { margin-bottom: 15px; }
+        label { display: block; font-weight: bold; margin-bottom: 5px; font-size: 14px; }
+        input[type="number"], select { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; font-family: monospace; }
+        .color-preview { width: 100%; height: 60px; border-radius: 6px; border: 1px solid #ddd; margin-top: 15px; transition: background-color 0.2s; }
+        .row { display: flex; gap: 10px; }
+        .row > div { flex: 1; }
+        canvas { width: 100%; max-width: 400px; height: auto; display: block; margin: 0 auto; background: #fff; border: 1px solid #eee; border-radius: 6px; }
+        .note { font-size: 12px; color: #888; margin-top: 10px; }
+        
+        @media (max-width: 768px) { .container { grid-template-columns: 1fr; } h1, .header-sub { grid-column: span 1; } }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>色彩空间转换与可视化</h1>
+    <div class="header-sub">基于 Bruce Lindbloom 的核心算法与矩阵</div>
+
+    <div class="card">
+        <div class="form-group">
+            <label for="colorSpace">选择 RGB 色彩空间 (默认白点 D65)</label>
+            <select id="colorSpace" onchange="triggerUpdate('rgb')">
+                <option value="sRGB">sRGB</option>
+                <option value="AdobeRGB">Adobe RGB (1998)</option>
+                <option value="DisplayP3">Display P3</option>
+            </select>
+        </div>
+
+        <hr style="border:0; border-top:1px solid #eee; margin: 20px 0;">
+
+        <h3>1. 标准 RGB 输入 (0-255)</h3>
+        <div class="row">
+            <div><label>R</label><input type="number" id="inpR" value="255" min="0" max="255" oninput="triggerUpdate('rgb')"></div>
+            <div><label>G</label><input type="number" id="inpG" value="128" min="0" max="255" oninput="triggerUpdate('rgb')"></div>
+            <div><label>B</label><input type="number" id="inpB" value="0" min="0" max="255" oninput="triggerUpdate('rgb')"></div>
+        </div>
+        <div class="color-preview" id="colorPreview"></div>
+
+        <hr style="border:0; border-top:1px solid #eee; margin: 20px 0;">
+
+        <h3>2. CIE 1931 XYZ 输出/输入 (0.0 - 1.0)</h3>
+        <div class="row">
+            <div><label>X</label><input type="number" id="inpX" step="0.0001" oninput="triggerUpdate('xyz')"></div>
+            <div><label>Y</label><input type="number" id="inpY" step="0.0001" oninput="triggerUpdate('xyz')"></div>
+            <div><label>Z</label><input type="number" id="inpZ" step="0.0001" oninput="triggerUpdate('xyz')"></div>
+        </div>
+        <div class="row" style="margin-top: 10px;">
+            <div><label>x (色度)</label><input type="text" id="out_x" readonly style="background:#f9f9f9;"></div>
+            <div><label>y (色度)</label><input type="text" id="out_y" readonly style="background:#f9f9f9;"></div>
+        </div>
+        <div class="note" id="gamutWarning" style="color: #e74c3c; display: none;">⚠️ 警告：当前 XYZ 坐标超出所选 RGB 色域，RGB 值已被截断。</div>
+    </div>
+
+    <div class="card" style="display: flex; flex-direction: column; align-items: center; justify-content: center;">
+        <h3 style="margin-top:0;">CIE 1931 xy 色度图</h3>
+        <canvas id="cieCanvas" width="400" height="450"></canvas>
+        <div class="note">黑线：光谱轨迹 (Spectral Locus)<br>虚线：所选色域 (Color Gamut)<br>红点：当前颜色坐标</div>
+    </div>
+</div>
+
+<script>
+    // --- 1. 色彩空间配置与矩阵定义 (参考 Bruce Lindbloom) ---
+    // 所有矩阵均对应 D65 参考白点
+    const ColorSpaces = {
+        sRGB: {
+            // 正向矩阵: Linear RGB -> XYZ
+            M: [
+                [0.4124564, 0.3575761, 0.1804375],
+                [0.2126729, 0.7151522, 0.0721750],
+                [0.0193339, 0.1191920, 0.9503041]
+            ],
+            // 逆向矩阵: XYZ -> Linear RGB
+            Mi: [
+                [ 3.2404542, -1.5371385, -0.4985314],
+                [-0.9692660,  1.8760108,  0.0415560],
+                [ 0.0556434, -0.2040259,  1.0572252]
+            ],
+            // EOTF: 非线性 RGB -> 线性 RGB (解码)
+            eotf: (v) => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4),
+            // OETF: 线性 RGB -> 非线性 RGB (编码)
+            oetf: (v) => v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055,
+            primaries: { r: [0.6400, 0.3300], g: [0.3000, 0.6000], b: [0.1500, 0.0600] }
+        },
+        AdobeRGB: {
+            M: [
+                [0.5767309, 0.1855540, 0.1881852],
+                [0.2973769, 0.6273491, 0.0752741],
+                [0.0270343, 0.0706872, 0.9911085]
+            ],
+            Mi: [
+                [ 2.0413690, -0.5649464, -0.3446944],
+                [-0.9692660,  1.8760108,  0.0415560],
+                [ 0.0134474, -0.1183897,  1.0154096]
+            ],
+            eotf: (v) => Math.pow(v, 2.19921875),
+            oetf: (v) => Math.pow(v, 1 / 2.19921875),
+            primaries: { r: [0.6400, 0.3300], g: [0.2100, 0.7100], b: [0.1500, 0.0600] }
+        },
+        DisplayP3: {
+            M: [
+                [0.4865709, 0.2656677, 0.1982173],
+                [0.2289746, 0.6917385, 0.0792869],
+                [0.0000000, 0.0451134, 1.0439444]
+            ],
+            Mi: [
+                [ 2.4934969, -0.9313836, -0.4027108],
+                [-0.8294890,  1.7626641,  0.0236246],
+                [ 0.0358458, -0.0761724,  0.9568845]
+            ],
+            eotf: (v) => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4),
+            oetf: (v) => v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055,
+            primaries: { r: [0.6800, 0.3200], g: [0.2650, 0.6900], b: [0.1500, 0.0600] }
+        }
+    };
+
+    // 矩阵乘法工具函数
+    function multiplyMatrixAndVector(matrix, vector) {
+        let result = [0, 0, 0];
+        for (let i = 0; i < 3; i++) {
+            result[i] = matrix[i][0] * vector[0] + matrix[i][1] * vector[1] + matrix[i][2] * vector[2];
+        }
+        return result;
+    }
+
+    // --- 2. 核心转换逻辑 ---
+
+    // 正向：RGB -> XYZ
+    function rgbToXyz() {
+        const space = ColorSpaces[document.getElementById('colorSpace').value];
+        // 1. 获取归一化的 RGB
+        let R = parseFloat(document.getElementById('inpR').value) / 255.0;
+        let G = parseFloat(document.getElementById('inpG').value) / 255.0;
+        let B = parseFloat(document.getElementById('inpB').value) / 255.0;
+
+        // 2. 解码 (应用 EOTF 得到线性光物理量)
+        let rLin = space.eotf(R);
+        let gLin = space.eotf(G);
+        let bLin = space.eotf(B);
+
+        // 3. 矩阵乘法
+        let xyz = multiplyMatrixAndVector(space.M, [rLin, gLin, bLin]);
+
+        // 更新 UI
+        document.getElementById('inpX').value = xyz[0].toFixed(4);
+        document.getElementById('inpY').value = xyz[1].toFixed(4);
+        document.getElementById('inpZ').value = xyz[2].toFixed(4);
+        
+        document.getElementById('gamutWarning').style.display = 'none';
+        updateChromaticityAndCanvas(xyz[0], xyz[1], xyz[2]);
+        updatePreviewColor(R, G, B);
+    }
+
+    // 逆向：XYZ -> RGB
+    function xyzToRgb() {
+        const space = ColorSpaces[document.getElementById('colorSpace').value];
+        let X = parseFloat(document.getElementById('inpX').value) || 0;
+        let Y = parseFloat(document.getElementById('inpY').value) || 0;
+        let Z = parseFloat(document.getElementById('inpZ').value) || 0;
+
+        // 1. 矩阵乘法得到线性 RGB
+        let linearRgb = multiplyMatrixAndVector(space.Mi, [X, Y, Z]);
+
+        // 检查色域外溢出
+        let outOfGamut = false;
+        let rgbNorm = linearRgb.map(c => {
+            if (c < 0 || c > 1) outOfGamut = true;
+            return Math.max(0, Math.min(1, c)); // 截断 (Clamping)
+        });
+
+        document.getElementById('gamutWarning').style.display = outOfGamut ? 'block' : 'none';
+
+        // 2. 编码 (应用 OETF 还原为设备码值)
+        let R = Math.round(space.oetf(rgbNorm[0]) * 255);
+        let G = Math.round(space.oetf(rgbNorm[1]) * 255);
+        let B = Math.round(space.oetf(rgbNorm[2]) * 255);
+
+        // 更新 UI
+        document.getElementById('inpR').value = R;
+        document.getElementById('inpG').value = G;
+        document.getElementById('inpB').value = B;
+
+        updateChromaticityAndCanvas(X, Y, Z);
+        updatePreviewColor(R / 255, G / 255, B / 255);
+    }
+
+    function triggerUpdate(source) {
+        if (source === 'rgb') rgbToXyz();
+        else if (source === 'xyz') xyzToRgb();
+    }
+
+    function updatePreviewColor(r, g, b) {
+        // CSS 需要 sRGB 才能正确显示颜色，我们这里简单映射以作预览
+        let r8 = Math.round(r * 255);
+        let g8 = Math.round(g * 255);
+        let b8 = Math.round(b * 255);
+        document.getElementById('colorPreview').style.backgroundColor = `rgb(${r8}, ${g8}, ${b8})`;
+    }
+
+    // --- 3. 可视化：Canvas 绘制 CIE 马蹄图 ---
+    const canvas = document.getElementById('cieCanvas');
+    const ctx = canvas.getContext('2d');
+
+    // 简化的光谱轨迹点 (x, y) 用于绘制外圈边界
+    const locusPoints = [
+        [0.1741, 0.0050], [0.1738, 0.0049], [0.1600, 0.0143], [0.1384, 0.0378], [0.1118, 0.0818],
+        [0.0860, 0.1384], [0.0573, 0.2223], [0.0264, 0.3540], [0.0093, 0.5042], [0.0142, 0.6053],
+        [0.0315, 0.6908], [0.0601, 0.7788], [0.1130, 0.8262], [0.1800, 0.8052], [0.2505, 0.7356],
+        [0.3204, 0.6628], [0.3927, 0.5902], [0.4673, 0.5190], [0.5420, 0.4485], [0.6158, 0.3802],
+        [0.6874, 0.3126], [0.7347, 0.2653]
+    ];
+
+    function mapToCanvas(x, y) {
+        const padding = 30;
+        const w = canvas.width - padding * 2;
+        const h = canvas.height - padding * 2;
+        // CIE x: 0 ~ 0.8, y: 0 ~ 0.9 映射
+        const cx = padding + (x / 0.8) * w;
+        const cy = canvas.height - padding - (y / 0.9) * h;
+        return [cx, cy];
+    }
+
+    function updateChromaticityAndCanvas(X, Y, Z) {
+        const sum = X + Y + Z;
+        let x = 0, y = 0;
+        if (sum > 0) {
+            x = X / sum;
+            y = Y / sum;
+        }
+        document.getElementById('out_x').value = x.toFixed(4);
+        document.getElementById('out_y').value = y.toFixed(4);
+
+        // 重新绘制 Canvas
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        // 绘制坐标系背景
+        ctx.strokeStyle = '#eee';
+        ctx.beginPath();
+        for(let i=0.1; i<=0.8; i+=0.1) {
+            let p1 = mapToCanvas(i, 0), p2 = mapToCanvas(i, 0.9);
+            ctx.moveTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]);
+            p1 = mapToCanvas(0, i); p2 = mapToCanvas(0.8, i);
+            ctx.moveTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]);
+        }
+        ctx.stroke();
+
+        // 1. 绘制光谱轨迹 (马蹄图边界)
+        ctx.beginPath();
+        let startPoint = mapToCanvas(locusPoints[0][0], locusPoints[0][1]);
+        ctx.moveTo(startPoint[0], startPoint[1]);
+        for (let i = 1; i < locusPoints.length; i++) {
+            let p = mapToCanvas(locusPoints[i][0], locusPoints[i][1]);
+            ctx.lineTo(p[0], p[1]);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = '#333';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // 2. 绘制当前选定空间的色域三角形
+        const space = ColorSpaces[document.getElementById('colorSpace').value];
+        const pR = mapToCanvas(space.primaries.r[0], space.primaries.r[1]);
+        const pG = mapToCanvas(space.primaries.g[0], space.primaries.g[1]);
+        const pB = mapToCanvas(space.primaries.b[0], space.primaries.b[1]);
+        ctx.beginPath();
+        ctx.moveTo(pR[0], pR[1]);
+        ctx.lineTo(pG[0], pG[1]);
+        ctx.lineTo(pB[0], pB[1]);
+        ctx.closePath();
+        ctx.strokeStyle = '#aaa';
+        ctx.setLineDash([5, 5]);
+        ctx.stroke();
+        ctx.setLineDash([]); // 恢复实线
+
+        // 3. 绘制当前点
+        if (sum > 0) {
+            const currentPoint = mapToCanvas(x, y);
+            ctx.beginPath();
+            ctx.arc(currentPoint[0], currentPoint[1], 6, 0, Math.PI * 2);
+            ctx.fillStyle = '#e74c3c';
+            ctx.fill();
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+        }
+    }
+
+    // 初始化运行一次
+    rgbToXyz();
+</script>
+</body>
+</html>
